@@ -23,6 +23,10 @@ VARIANTS = {
     'super16': ['depth_super_bins=16'],
     'floor005': ['depth_floor=0.05'],
     'floor02': ['depth_floor=0.2'],
+    'class_inverse': ['class_weight_mode=inverse_freq'],
+    'depth_w05': ['depth_weight=0.5'],
+    'class_inverse_depth_w05': ['class_weight_mode=inverse_freq',
+                                'depth_weight=0.5'],
 }
 
 

@@ -11,6 +11,7 @@
 #   OVERFIT=4 scripts/run_mps_full.sh                # convergence smoke test (NOT metrics)
 #   DATA_ROOT=/path/to/v1.0-mini scripts/run_mps_full.sh
 #   TRAIN_DEVICE=cuda scripts/run_mps_full.sh 60      # Linux CUDA (use VENV_DIR or --no-venv)
+#   CONFIG=projects/configs/gsdocc_edge_regnet_next.py scripts/run_mps_full.sh 60
 #   scripts/run_mps_full.sh --no-venv 200            # reuse the current interpreter
 #
 # Both the trainer and the exporter are driven by
@@ -30,7 +31,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-CONFIG="projects/configs/gsdocc_edge_regnet.py"
+CONFIG="${CONFIG:-projects/configs/gsdocc_edge_regnet.py}"
 
 # MPS has no kernel for a few ops (3-D pooling, some pad/gather forms). Without
 # this the first missing kernel raises instead of falling back to CPU.

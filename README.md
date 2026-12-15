@@ -105,6 +105,26 @@ Occ3D 的绝对指标；每个配置至少固定 2–3 个 seed。
   在 `temporal_frames>1` 且未显式提供 `prev_bev` 时直接报错，不会静默用零训练。
 - **文档**：`progress.md` 记录当前状态与训练进度；旧的评审/对比/论文快照已移除，避免误引用旧数字。
 
+## 下一轮候选（不要用于续训当前 run）
+
+`projects/configs/gsdocc_edge_regnet_next.py` 只改两处训练相关开关：
+
+- `class_weight_mode='inverse_freq'`：`counts_log` 权重只跨约 2x，rare classes 对 mIoU 影响太小；
+- `depth_supervision.weight=0.5`：depth_ce 在 45 epoch 仍约 2.9-3.1，给深度分支更大损失预算。
+
+```bash
+CONFIG=projects/configs/gsdocc_edge_regnet_next.py FRESH=1 \
+  OUT_DIR=work_dirs/gsdocc_edge_mps_25d_next \
+  DATA_ROOT=/Users/dora/Downloads/v1.0-mini scripts/run_mps_full.sh 60
+```
+
+这两个开关尚未在 mini CV 上验证，只能作为下一轮单变量入口。`tools/mini_ablation.py`
+已加入 `class_inverse`、`depth_w05` 与组合 arms。
+
+验证路径已修复：`evaluate()` 现在把 `prev_bev` 传给模型；修复后的 2 帧 sidecar 在
+iter_04444 得 mIoU 9.53 / RayIoU 6.56，同 checkpoint 的旧单帧日志为 9.70 / 6.26。
+当前 60-epoch 进程启动时加载的是修复前代码，所以它的日志仍是单帧验证；本轮没有停它。
+
 ## 引用
 
 ```bibtex
