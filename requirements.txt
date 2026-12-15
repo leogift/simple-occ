@@ -1,0 +1,9 @@
+# Standalone NPU-edge path (tools/train_edge_mini.py, tools/build_edge_deploy.py).
+numpy>=1.26
+Pillow>=10
+torch>=2.2
+torchvision>=0.17
+onnx>=1.14
+onnxruntime>=1.17
+# Optional: ONNX graph fusion optimizer used by tools/optimize_gsdocc_onnx.py
+# onnxoptimizer>=0.3
