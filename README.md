@@ -24,27 +24,39 @@ tools/
   probe_25d_blocks.py                # zfold/feature gate/focal/camera-aware/GSDL 探针
   probe_masked_mean.py               # masked_mean 掩码一致性探针
   verify_npu_conformance.py          # ONNX 四铁律/parity 审计
-scripts/run_mps_full.sh              # Apple Silicon 一键训练 + 验证 + 导出
-docs/README.md                       # 当前文档/状态/命令
+scripts/run_mps_full.sh              # MPS/CUDA/CPU 一键训练 + 验证 + 导出（名称保留兼容）
+progress.md                          # 当前训练/改动进度
 findings.md                          # 工程发现与记录
 ```
 
 ## 依赖边界
 
 当前已验证的 standalone 路径只需要：`numpy`、`Pillow`、`torch`、`torchvision`、`onnx`、
-`onnxruntime`（见 `requirements.txt`）。不再包含 mmdet3d 的训练/数据管线脚本；
-`scripts/run_mps_full.sh` 会自动创建 `.venv-mps` 并安装运行依赖。
+`onnxruntime`（见 `requirements.txt`）。不再包含 mmdet3d 的训练/数据管线脚本。
+`scripts/run_mps_full.sh` 默认创建或复用 `.venv-mps`；CUDA 机器用 `VENV_DIR`
+指定已装 CUDA torch 的环境，或用 `--no-venv PYTHON=/path/to/cuda/python` 复用现有解释器。
+ONNX 导出固定在 CPU 侧完成，训练与验证使用所选设备。
 
-## 快速开始（macOS Apple Silicon / MPS）
+## 快速开始（MPS / CUDA / CPU）
 
 ```bash
 cd /Volumes/Workspace/GSDOCC
 
-# 正式训练（必须 fresh；旧图 checkpoint 不兼容）
+# 正式训练（自动选择 MPS > CUDA > CPU；旧图 checkpoint 不兼容）
 FRESH=1 OUT_DIR=work_dirs/gsdocc_edge_mps_25d scripts/run_mps_full.sh 60
 
 # 1-step smoke（只验证流程，不是精度）
 FRESH=1 OUT_DIR=work_dirs/gsdocc_edge_mps_25d_smoke MAX_STEPS=50 scripts/run_mps_full.sh 1
+
+# CUDA：复用现有 CUDA torch 环境，避免脚本新建 CPU venv
+TRAIN_DEVICE=cuda PYTHON=/path/to/cuda/venv/bin/python \
+  scripts/run_mps_full.sh --no-venv 60
+
+# 或指定 VENV_DIR（该环境需自行安装匹配的 CUDA torch）
+TRAIN_DEVICE=cuda VENV_DIR=.venv-cuda scripts/run_mps_full.sh 60
+
+# 没有 GPU 时显式 CPU
+TRAIN_DEVICE=cpu ALLOW_CPU=1 scripts/run_mps_full.sh 1
 
 # 当前配置导出（随机权重仅验证图；正式导出用 --checkpoint + --use-ema）
 python tools/build_edge_deploy.py --from-config projects/configs/gsdocc_edge_regnet.py \
@@ -56,6 +68,9 @@ python tools/probe_depth_weighting.py
 python tools/probe_25d_blocks.py
 python tools/probe_masked_mean.py
 ```
+
+`TRAIN_DEVICE` 默认 `auto`：有 MPS 用 MPS，其次 CUDA，最后 CPU；无 MPS/CUDA 时
+必须显式给 `TRAIN_DEVICE=cpu` 或 `ALLOW_CPU=1`，避免脚本静默跑回 CPU。
 
 不要省略 `--from-config`：不带它时构建器会退回旧默认，导出的图与当前配置不同。
 
@@ -85,10 +100,10 @@ Occ3D 的绝对指标；每个配置至少固定 2–3 个 seed。
   1/Z（Z=8），改变 BEV 尺度与 BN 期望；必须从头重训，旧 14.39 checkpoint 不可迁移
   （26 missing / 9 unexpected）。
 - **精度未完成**：当前 2.5D 结构（深度加权、zfold、feature gate、sigmoid focal、GSDL）
-  只做了 1-step mini 冒烟与探针；没有完整 Occ3D/nuScenes 训练或官方评测。
+  正在跑 60-epoch mini 训练（仅同池趋势）；没有完整 Occ3D/nuScenes 训练或官方评测。
 - **两条路径**：已验证的 2 帧入口是 `train_edge_mini.py` 与导出器；mmdet3d detector
   在 `temporal_frames>1` 且未显式提供 `prev_bev` 时直接报错，不会静默用零训练。
-- **文档**：`docs/README.md` 记录当前状态；旧的评审/对比/论文快照已移除，避免误引用旧数字。
+- **文档**：`progress.md` 记录当前状态与训练进度；旧的评审/对比/论文快照已移除，避免误引用旧数字。
 
 ## 引用
 

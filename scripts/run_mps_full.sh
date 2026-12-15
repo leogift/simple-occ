@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #---------------------------------------------------------------------------------------#
-# Train + validate + export on Apple Silicon (MPS), driven by the config file.          #
+# Train + validate + export on MPS or CUDA, driven by the config file.                 #
 #---------------------------------------------------------------------------------------#
-# Usage (on the Mac) -- counted in EPOCHS, not iterations:
+# Usage -- counted in EPOCHS, not iterations:
 #   scripts/run_mps_full.sh                          # 60 epochs (config defines the rest)
 #   scripts/run_mps_full.sh 100                      # custom epoch count
 #   MAX_EPOCHS=10 scripts/run_mps_full.sh 60         # chunked: stop after 10 of 60
@@ -10,6 +10,7 @@
 #   FRESH=1 scripts/run_mps_full.sh                  # move the old run aside, start clean
 #   OVERFIT=4 scripts/run_mps_full.sh                # convergence smoke test (NOT metrics)
 #   DATA_ROOT=/path/to/v1.0-mini scripts/run_mps_full.sh
+#   TRAIN_DEVICE=cuda scripts/run_mps_full.sh 60      # Linux CUDA (use VENV_DIR or --no-venv)
 #   scripts/run_mps_full.sh --no-venv 200            # reuse the current interpreter
 #
 # Both the trainer and the exporter are driven by
@@ -59,6 +60,12 @@ LR="${LR:-$([[ -n "$INIT_CKPT" ]] && echo 5e-5 || echo 1e-4)}"
 DATA_ROOT="${DATA_ROOT:-$HOME/Downloads/v1.0-mini}"
 GT_ROOT="${GT_ROOT:-$DATA_ROOT/gts}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/work_dirs/gsdocc_edge_mps}"
+TRAIN_DEVICE="${TRAIN_DEVICE:-auto}"
+export TRAIN_DEVICE
+# Override the interpreter/venv on a CUDA host, e.g.
+#   VENV_DIR=.venv-cuda scripts/run_mps_full.sh 60
+#   --no-venv PYTHON=/path/to/cuda/python scripts/run_mps_full.sh 60
+VENV_DIR="${VENV_DIR:-$REPO_ROOT/.venv-mps}"
 
 if [[ ! -f "$DATA_ROOT/v1.0-mini/sample.json" ]]; then
   echo "ERROR: $DATA_ROOT does not look like a nuScenes root" >&2
@@ -74,30 +81,39 @@ if [[ ! -f "$CONFIG" ]]; then
   exit 1
 fi
 
-PY=python3
+PY="${PYTHON:-python3}"
 if [[ "$NO_VENV" -eq 0 ]]; then
-  if [[ ! -d .venv-mps ]]; then
-    echo "== creating .venv-mps (first run only)"
-    python3 -m venv .venv-mps
-    ./.venv-mps/bin/python -m pip install -q --upgrade pip
-    ./.venv-mps/bin/python -m pip install -q torch torchvision onnx onnxruntime numpy pillow
+  if [[ ! -d "$VENV_DIR" ]]; then
+    echo "== creating $VENV_DIR (first run only)"
+    "$PY" -m venv "$VENV_DIR"
+    "$VENV_DIR/bin/python" -m pip install -q --upgrade pip
+    "$VENV_DIR/bin/python" -m pip install -q torch torchvision onnx onnxruntime numpy pillow
   fi
-  PY="$REPO_ROOT/.venv-mps/bin/python"
+  PY="$VENV_DIR/bin/python"
 fi
 
 echo "== interpreter: $PY"
 "$PY" - <<'PY'
-import sys, torch, torchvision
-ok = torch.backends.mps.is_available()
-print('torch %s | torchvision %s | mps available: %s'
-      % (torch.__version__, torchvision.__version__, ok))
-if not ok:
-    import os
+import os, sys, torch, torchvision
+mps_backend = getattr(torch.backends, 'mps', None)
+mps_ok = bool(mps_backend is not None and mps_backend.is_available())
+cuda_ok = bool(torch.cuda.is_available())
+want = (os.environ.get('TRAIN_DEVICE') or 'auto').strip().lower()
+print('torch %s | torchvision %s | cuda %s | mps %s | target %s'
+      % (torch.__version__, torchvision.__version__,
+         torch.version.cuda, mps_ok, want))
+if want not in ('auto', 'mps', 'cuda', 'cpu'):
+    sys.exit('TRAIN_DEVICE must be auto/mps/cuda/cpu, got %r' % want)
+if want == 'mps' and not mps_ok:
+    sys.exit('TRAIN_DEVICE=mps but torch reports no MPS backend')
+if want == 'cuda' and not cuda_ok:
+    sys.exit('TRAIN_DEVICE=cuda but torch.cuda.is_available() is false')
+if want == 'auto' and not (mps_ok or cuda_ok):
     if os.environ.get('ALLOW_CPU') == '1':
-        print('WARNING: MPS unavailable, continuing on CPU because ALLOW_CPU=1')
+        print('WARNING: no MPS/CUDA, continuing on CPU because ALLOW_CPU=1')
     else:
-        sys.exit('MPS is not available: needs macOS 12.3+, an Apple Silicon or '
-                 'AMD GPU, and a torch build that ships the MPS backend')
+        sys.exit('No MPS or CUDA backend. Set TRAIN_DEVICE=cpu or ALLOW_CPU=1 '
+                 'to run on CPU explicitly.')
 PY
 
 # A checkpoint from a previous geometry (different ch/bev/dz/temporal/...) cannot
@@ -116,7 +132,7 @@ echo "== console log: $LOG"
 # this script never depend on the dataset size.
 TRAIN_ARGS=(--from-config "$CONFIG"
             --data-root "$DATA_ROOT" --gt-root "$GT_ROOT"
-            --out-dir "$OUT_DIR" --device auto --pretrained
+            --out-dir "$OUT_DIR" --device "$TRAIN_DEVICE" --pretrained
             --epochs "$EPOCHS" --accum "$ACCUM" --lr "$LR"
             --log-every "$LOG_EVERY"
             --val-every-epochs "$VAL_EPOCHS" \

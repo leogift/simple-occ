@@ -30,6 +30,7 @@ Usage::
 """
 import argparse
 import contextlib
+import gc
 import json
 import math
 import os
@@ -58,6 +59,26 @@ CAMS = ('CAM_FRONT_LEFT', 'CAM_FRONT', 'CAM_FRONT_RIGHT',
 PC_RANGE = [-40.0, -40.0, -1.0, 40.0, 40.0, 5.4]
 MEAN = np.array([123.675, 116.28, 103.53], np.float32) / 255.0
 STD = np.array([58.395, 57.12, 57.375], np.float32) / 255.0
+
+
+def _mps_available():
+    """False on torch builds/OSes without the MPS backend."""
+    backend = getattr(torch.backends, 'mps', None)
+    return bool(backend is not None and backend.is_available())
+
+
+def _release_device_cache(device):
+    """Drop Python cycles and cached accelerator blocks after a large phase.
+
+    The caching allocators keep freed blocks in the driver until empty_cache();
+    Python's cyclic garbage can also keep temporary validation/checkpoint
+    objects alive.  Neither changes the model state; this only releases memory.
+    """
+    gc.collect()
+    if device.type == 'mps' and hasattr(torch, 'mps'):
+        torch.mps.empty_cache()
+    elif device.type == 'cuda':
+        torch.cuda.empty_cache()
 
 
 # --------------------------------------------------------------------------- #
@@ -495,8 +516,8 @@ class Prefetcher:
     """Decode the next micro-batches on a background thread.
 
     ``load_images`` is six JPEG decodes + resize + normalise per sample; it runs
-    on the CPU while the model runs on MPS, so overlapping the two removes the
-    idle gap between steps. The queue is bounded, so memory stays at
+    on the CPU while the model runs on the accelerator (MPS or CUDA), so
+    overlapping the two removes the idle gap between steps. The queue is bounded, so memory stays at
     ``depth`` samples (~13 MB each at 256x704).
     """
 
@@ -533,6 +554,22 @@ class Prefetcher:
         if isinstance(item, Exception):
             raise item
         return item
+
+    def close(self, timeout=5.0):
+        """Wait for the producer and drain its bounded queue.
+
+        Normal training consumes every item, so join() returns immediately.
+        Draining after an exception prevents a daemon thread from holding the
+        last prefetched images until the process exits.
+        """
+        self.thread.join(timeout=timeout)
+        if self.thread.is_alive():
+            while True:
+                try:
+                    self.q.get_nowait()
+                except queue.Empty:
+                    break
+            self.thread.join(timeout=timeout)
 
 
 class ModelEMA:
@@ -607,7 +644,7 @@ def evaluate(net, index, args, device, prev_of=None):
         prev_bev = temporal_inputs(net, entry, prev_of, args, device)
         with torch.no_grad():
             logits = net(torch.from_numpy(img).to(device),
-                         torch.from_numpy(grid).to(device))
+                         torch.from_numpy(grid).to(device), prev_bev)
             pred = logits_to_label_map(logits, dz=args.dz)
         hist += np.bincount(pred.astype(np.int64).ravel(), minlength=18)
         miou.add_batch(pred, gt)
@@ -962,10 +999,12 @@ def main():
 
     os.makedirs(args.out_dir, exist_ok=True)
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
     np.random.seed(args.seed)
     torch.set_num_threads(args.threads)
     if args.device == 'auto':
-        if torch.backends.mps.is_available():
+        if _mps_available():
             dev = 'mps'
         elif torch.cuda.is_available():
             dev = 'cuda'
@@ -973,7 +1012,7 @@ def main():
             dev = 'cpu'
     else:
         dev = args.device
-    if dev == 'mps' and not torch.backends.mps.is_available():
+    if dev == 'mps' and not _mps_available():
         raise SystemExit('--device mps requested but torch reports no MPS '
                          'backend (needs macOS 12.3+ and a torch build with MPS)')
     if dev == 'cuda' and not torch.cuda.is_available():
@@ -981,6 +1020,8 @@ def main():
     device = torch.device(dev)
     print('device: %s (PYTORCH_ENABLE_MPS_FALLBACK=%s)'
           % (device, os.environ.get('PYTORCH_ENABLE_MPS_FALLBACK')))
+    if device.type == 'cuda':
+        print('cuda device: %s' % torch.cuda.get_device_name(device))
 
     index, skipped = build_index(args.data_root, args.gt_root)
     scenes = sorted({e['scene'] for e in index})
@@ -1634,6 +1675,7 @@ def main():
                      ' '.join('%s %.1f' % (names[c], v)
                               for c, v in top_iou) or '(all zero)'))
             log['val'].append({'iter': it, **res})
+            _release_device_cache(device)
 
         if args.ckpt_every and it % args.ckpt_every == 0:
             path = os.path.join(args.out_dir, 'iter_%05d.pth' % it)
@@ -1646,11 +1688,13 @@ def main():
                         'iter': it, 'args': vars(args)}, path)
             print('  saved', path)
 
-        # Epoch boundary: drop cached MPS blocks so the allocator does not grow
-        # across 60 epochs (the cached pool is never returned to the OS).
-        if it % steps_per_epoch == 0 and device.type == 'mps':
-            torch.mps.empty_cache()
+        # Epoch boundary: drop cached blocks so the allocator does not grow
+        # across 60 epochs (MPS and CUDA pools are not returned eagerly).
+        if it % steps_per_epoch == 0:
+            _release_device_cache(device)
 
+    if prefetch is not None:
+        prefetch.close()
     final = os.path.join(args.out_dir, 'latest.pth')
     torch.save({'state_dict': {k: v.detach().cpu()
                                for k, v in net.state_dict().items()},
